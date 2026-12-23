@@ -20,12 +20,14 @@ const WRAPPERS = new Set(['nice', 'time', 'command', 'xargs', 'timeout', 'env', 
 
 const home = (p) => String(p)
   .replace(/^~(?=\/|$)/, os.homedir())
-  .replace(/^\$(?:\{HOME\}|HOME\b)/, os.homedir());
+  .replace(/^\$(?:\{HOME\}|HOME\b)/, os.homedir())
+  // Git Bash on Windows names drives /c/…, which Node reads as C:\c\….
+  .replace(/^\/([A-Za-z])(?:\/|$)/, (m, d) => (process.platform === 'win32' ? `${d.toUpperCase()}:/` : m));
 // The part of p below root, or null. path.relative, not a `${root}/` prefix: on Windows paths
 // use `\` and compare without regard to case, and the prefix test never matched there.
 const relativeTo = (root, p) => {
   const rel = path.relative(root, p);
-  return rel.startsWith('..') || path.isAbsolute(rel) ? null : rel;
+  return rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel) ? null : rel;
 };
 const within = (p, root) => relativeTo(root, p) !== null;
 
