@@ -4,7 +4,7 @@ import { join, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { ProcessRunner, type RunOptions, type RunResult, type Runner } from '../platform/process-runner.js';
 import { MemoryLog } from '../refresh/refresh.testkit.js';
-import { InstallError, Installer, type InstallOptions } from './installer.js';
+import { InstallError, Installer, pythonRequestFor, type InstallOptions } from './installer.js';
 
 const REPO = resolve(import.meta.dirname, '..', '..', '..');
 
@@ -82,5 +82,57 @@ describe('Installer', () => {
     await installer().run(options({ skipRefresh: true, skipClientCli: true }));
     expect(runner.calls.find((call) => call.includes('configure_agent_integrations.py'))).toContain('--include-legacy-kimi');
     expect(json('.kimi/mcp.json').mcpServers?.asm?.command).toBe(tools.get('uv'));
+  });
+
+  describe('pythonRequestFor', () => {
+    // process.arch and PROCESSOR_IDENTIFIER as measured in a Windows 11 ARM64 VM (23/12/2026).
+    const ARM_CPU = { PROCESSOR_IDENTIFIER: 'ARMv8 (64-bit) Family 8 Model 0 Revision   0, QEMU' };
+    it('asks for x64 Python on Windows on ARM, whichever Node build runs the installer', () => {
+      expect(pythonRequestFor('win32', 'arm64', ARM_CPU)).toBe('cpython-3.12-windows-x86_64-none');
+      expect(pythonRequestFor('win32', 'x64', ARM_CPU)).toBe('cpython-3.12-windows-x86_64-none'); // emulated Node says AMD64
+    });
+    it('leaves uv\'s pick alone everywhere else', () => {
+      expect(pythonRequestFor('win32', 'x64', { PROCESSOR_IDENTIFIER: 'Intel64 Family 6 Model 154 Stepping 3, GenuineIntel' })).toBeUndefined();
+      expect(pythonRequestFor('win32', 'x64', {})).toBeUndefined();
+      expect(pythonRequestFor('darwin', 'arm64', {})).toBeUndefined();
+      expect(pythonRequestFor('linux', 'arm64', {})).toBeUndefined();
+    });
+  });
+
+  describe('Python pin', () => {
+    const X64 = 'cpython-3.12-windows-x86_64-none';
+    const quiet: Runner = { run: async () => ({ code: 0, output: '', stdout: '' }) };
+    // A scratch checkout: these runs must never write into the real repository.
+    const pinned = (dir: string) => join(dir, '.python-version');
+    const run = async (pythonRequest?: string, seen: boolean[] = []) => {
+      const repo = join(root, 'repo');
+      mkdirSync(repo, { recursive: true });
+      const refresh = async () => { seen.push(existsSync(pinned(repo)), existsSync(pinned(join(root, 'runtime')))); };
+      await new Installer(quiet, log, refresh, (name) => tools.get(name)).run(options({ repo, skipClientCli: true, pythonRequest }));
+      return repo;
+    };
+
+    it('pins the requested Python in the checkout and the runtime before the refresh runs uv', async () => {
+      const seen: boolean[] = [];
+      const repo = await run(X64, seen);
+      expect(seen).toEqual([true, true]);
+      expect(readFileSync(pinned(repo), 'utf8')).toBe(`${X64}\n`);
+      expect(readFileSync(pinned(join(root, 'runtime')), 'utf8')).toBe(`${X64}\n`);
+    });
+
+    it('keeps a pin the user already set, and warns when it differs', async () => {
+      mkdirSync(join(root, 'repo'), { recursive: true });
+      writeFileSync(pinned(join(root, 'repo')), '3.13\n');
+      const repo = await run(X64);
+      expect(readFileSync(pinned(repo), 'utf8')).toBe('3.13\n');
+      expect(log.lines.some((line) => line.startsWith('WARN ') && line.includes('3.13') && line.includes(X64))).toBe(true);
+      await run(X64);
+      expect(log.lines.filter((line) => line.startsWith('WARN ') && line.includes(pinned(join(root, 'runtime'))))).toEqual([]);
+    });
+
+    it('pins nothing when no Python is requested', async () => {
+      const repo = await run(undefined);
+      expect(existsSync(pinned(repo)) || existsSync(pinned(join(root, 'runtime')))).toBe(false);
+    });
   });
 });

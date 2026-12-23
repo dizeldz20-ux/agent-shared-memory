@@ -16,7 +16,7 @@ import { GraphRefresh } from '../refresh/graph-refresh.js';
 import { Refresh } from '../refresh/refresh.js';
 import type { RefreshLog } from '../refresh/refresh.types.js';
 import { withToolPath } from '../refresh/tool-path.js';
-import { InstallError, Installer } from './installer.js';
+import { InstallError, Installer, pythonRequestFor } from './installer.js';
 
 const log: RefreshLog = {
   info: (line) => process.stdout.write(`${line}\n`),
@@ -42,6 +42,7 @@ async function main(): Promise<void> {
     configHome: process.env.ASM_CONFIG_HOME || home,
     skipRefresh: process.env.ASM_SKIP_REFRESH === '1',
     skipClientCli: process.env.ASM_SKIP_CLIENT_CLI === '1',
+    pythonRequest: pythonRequestFor(process.platform, process.arch, process.env),
   });
 }
 
