@@ -997,6 +997,24 @@ def _record_fields(record: dict) -> list[tuple[set[str], float]]:
     return cached
 
 
+# A result that does not touch the project the query names ranks at this share.
+SCOPE_MISS = 0.5
+
+
+def _scope_tokens(tokens: list[str]) -> set[str]:
+    """Query tokens that name a mapped project: the same rule as scopeTokens() in the prompt hook.
+
+    Live, "תתקן את הבאג במסך ההגדרות של knx-programmer" returned twenty pages about other
+    products: IDF reads a project name as common, since it lands on every file of the project,
+    while two generic words met by chance in unrelated page bodies.
+    """
+    names = {str(n.get("label") or "").lower() for nid, n in NODES.items()
+             if n.get("kind") == "dir" and ":project:" in nid}
+    # A pasted absolute path names its project as one segment of a single token.
+    return {part for t in tokens for part in (t, *t.split("/"))
+            if part in names and len(part) >= 4 and part != "node_modules"}
+
+
 @mcp.tool()
 def brain_search(query: str) -> list[dict]:
     """Search ASM across vault pages, mapped code, and immediate shared-memory records."""
@@ -1004,6 +1022,8 @@ def brain_search(query: str) -> list[dict]:
     tokens = tokenize(query)
     if not tokens:
         return []
+    scope = _scope_tokens(tokens)
+    tokens += [t for t in sorted(scope) if t not in tokens]  # a project named inside a path is asked for too
     # Same field weights as the prompt hook; IDF over the matched candidates does the
     # ranking so `index.ts` (hundreds of files) cannot outrank a token that lands on five.
     records = memory_records()
@@ -1032,9 +1052,16 @@ def brain_search(query: str) -> list[dict]:
     for hits, _, _, _ in candidates:
         for t, _ in hits:
             df[t] += 1
+
+    def idf(t: str) -> float:
+        d = 1 if t in scope else df[t]  # a named project ranks as a rare word
+        return math.log((total - d + 0.5) / (d + 0.5) + 1)
+
     results = []
     for hits, knowledge, item, weight in candidates:
-        rank = sum(s * math.log((total - df[t] + 0.5) / (df[t] + 0.5) + 1) for t, s in hits)
+        rank = sum(s * idf(t) for t, s in hits)
+        if scope and not any(t in scope for t, _ in hits):
+            rank *= SCOPE_MISS
         if knowledge:
             rank *= 1.25  # knowledge and fresh handoffs outrank a file at equal evidence
         results.append((rank * weight, item))
