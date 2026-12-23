@@ -1330,12 +1330,12 @@ def memory_record(
     session_id: str,
     summary: str,
     details: str = "",
-    files: list[str] | None = None,
-    decisions: list[str] | None = None,
-    open_threads: list[str] | None = None,
+    files: list[str] | str | None = None,
+    decisions: list[str] | str | None = None,
+    open_threads: list[str] | str | None = None,
     agent: str = "agent",
-    supersedes: list[str] | None = None,
-    resolves: list[str] | None = None,
+    supersedes: list[str] | str | None = None,
+    resolves: list[str] | str | None = None,
     corrects: list[dict] | None = None,
 ) -> dict:
     """Persist a completed unit of work into immediate ASM memory and the Obsidian daily log.
@@ -1347,7 +1347,8 @@ def memory_record(
     `supersedes` names earlier memory ids this record replaces (a corrected fact, a thread
     now closed); they stop surfacing in search and recall but stay readable by id.
     Credentials and card numbers are redacted mechanically; `redactions` lists what kinds.
-    The response lists `thread_ids` (`<record-id>#<n>`) for the open threads it stored.
+    The response names the record by `id` and lists `thread_ids` (`<record-id>#<n>`) for the
+    open threads it stored; a list field also takes one string.
     `resolves` closes what this work finished: a thread id `<record-id>#<n>`, a record id
     (all its threads), or a plan page `vault:<id>` (marked done). `corrects` files stale
     claims for the curator: [{"target": "vault:<id>" | "mem:<file>" | "idx:<index>:<file>",
@@ -1376,6 +1377,9 @@ def memory_record(
         supersedes = supersedes or leaked.get("supersedes")  # type: ignore[assignment]
         resolves = resolves or leaked.get("resolves")  # type: ignore[assignment]
         corrects = corrects or leaked.get("corrects")  # type: ignore[assignment]
+    # One string where a list belongs failed MCP validation 13 times in 14 days; it is one item.
+    files, decisions, open_threads, supersedes, resolves = (
+        [value] if isinstance(value, str) else value for value in (files, decisions, open_threads, supersedes, resolves))
 
     full_summary = " ".join(clean(summary, 20000).split())
     summary = full_summary[:500]
@@ -1404,8 +1408,7 @@ def memory_record(
     existing = next((record for record in known if record.get("id") == digest), None)
     if existing:
         stored = [f"{digest}#{index}" for index in range(len(existing.get("open_threads") or []))]
-        return {"ok": True, "duplicate": True, "record": existing,
-                "thread_ids": stored, "warnings": warnings}
+        return _reply({"ok": True, "duplicate": True, "id": digest, "thread_ids": stored, "warnings": warnings})
     # Only ids that exist can be superseded: a typo must not silently retire nothing, and a
     # record can never retire itself.
     known_ids = {record["id"] for record in known}
@@ -1434,9 +1437,9 @@ def memory_record(
     resolved, ignored_resolves = _apply_resolves(list(resolves or []), record, known_by_id)
     requested, ignored_corrects = _request_corrections(list(corrects or []), record)
     daily_path, vault_status = _daily_section(record)
-    return {
+    return _reply({
         "ok": True,
-        "record": record,
+        "id": digest,
         "thread_ids": thread_ids,
         "warnings": warnings,
         "redactions": redactions,
@@ -1447,7 +1450,13 @@ def memory_record(
         "ignored_corrects": ignored_corrects,
         "daily_path": str(daily_path) if daily_path else None,
         "vault_status": vault_status,
-    }
+    })
+
+
+def _reply(reply: dict) -> dict:
+    """What the agent does not already know. The record itself is what it just sent, and echoing
+    it back cost a median 2.4k characters on each of 4,542 calls in 14 days; empty fields go too."""
+    return {key: value for key, value in reply.items() if value or key in ("ok", "id", "thread_ids")}
 
 
 def _record_cli_args(payload: dict) -> dict:

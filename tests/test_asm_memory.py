@@ -22,6 +22,11 @@ from source_manifest import expanded_sources
 PROJECT = Path(__file__).resolve().parents[1]
 
 
+def stored(module, reply: dict) -> dict:
+    """The record a memory_record reply names, read back from memory.jsonl: the reply carries its id only."""
+    return next(r for r in module.memory_records(include_superseded=True) if r["id"] == reply["id"])
+
+
 def load_mcp(runtime: Path, nodes=None, links=None):
     shutil.copy2(PROJECT / "mcp_server.py", runtime / "mcp_server.py")
     # asm_text.py is imported by the server; refresh.sh deploys it the same way.
@@ -89,7 +94,7 @@ class SharedMemoryTests(unittest.TestCase):
             agent="Codex",
         )
         self.assertTrue(result["ok"])
-        record = result["record"]
+        record = stored(self.module, result)
         memory_lines = (self.runtime / "memory.jsonl").read_text(encoding="utf-8").splitlines()
         self.assertEqual(len(memory_lines), 1)
         self.assertEqual(json.loads(memory_lines[0])["session_id"], "codex-test-1")
@@ -165,7 +170,8 @@ class SharedMemoryTests(unittest.TestCase):
         done = self.run_record_cli(json.dumps({"session_id": "cli-2", "summary": "Recorded from the shell fallback",
                                                "details": "One file and one thread, given as plain strings.",
                                                "files": "src/app.py", "open_threads": "rerun the sweep"}))
-        record = json.loads(done.stdout)["record"]
+        self.assertTrue(json.loads(done.stdout)["id"])
+        record = json.loads((self.runtime / "memory.jsonl").read_text(encoding="utf-8").splitlines()[-1])
         self.assertEqual(record["files"], ["src/app.py"])
         self.assertEqual(record["open_threads"], ["rerun the sweep"])
         for bad in ("", "[1, 2]", "not json"):
@@ -188,26 +194,27 @@ class SharedMemoryTests(unittest.TestCase):
         )
         self.assertTrue(result["ok"])
         self.assertEqual(result["redactions"], ["api-key", "credential-pair", "bearer", "credit-card"])
-        stored = (self.runtime / "memory.jsonl").read_text(encoding="utf-8")
-        self.assertNotIn(key, stored)
-        self.assertNotIn("hunter22hunter", stored)
-        self.assertIn("[redacted: api-key]", stored)
-        self.assertIn("****1111", stored)
+        raw = (self.runtime / "memory.jsonl").read_text(encoding="utf-8")
+        self.assertNotIn(key, raw)
+        self.assertNotIn("hunter22hunter", raw)
+        self.assertIn("[redacted: api-key]", raw)
+        self.assertIn("****1111", raw)
         # Operational facts and code talk stay: phones, internal addresses, `token: string`.
         plain = self.module.memory_record(
             "scrub-2", "Support line documented",
             "The bot answers on 0500000000 via 192.0.2.12; token: string, password: required field, "
             "secret = os.environ['TOWER_CREDENTIAL_KEY'], Basic authentication-header parsing.")
-        self.assertEqual(plain["redactions"], [])
-        self.assertIn("0500000000", plain["record"]["details"])
-        self.assertIn("password: required field", plain["record"]["details"])
-        self.assertIn("os.environ['TOWER_CREDENTIAL_KEY']", plain["record"]["details"])
+        self.assertEqual(plain.get("redactions", []), [])
+        self.assertIn("0500000000", stored(self.module, plain)["details"])
+        self.assertIn("password: required field", stored(self.module, plain)["details"])
+        self.assertIn("os.environ['TOWER_CREDENTIAL_KEY']", stored(self.module, plain)["details"])
 
     def test_superseded_record_leaves_recall_but_stays_readable_by_id(self):
-        first = self.module.memory_record("sup-1", "Startup flag defaults to off", "Verified the launcher reads STARTUP_FLAG=0 by default.")["record"]
+        first = self.module.memory_record("sup-1", "Startup flag defaults to off", "Verified the launcher reads STARTUP_FLAG=0 by default.")
         second = self.module.memory_record(
             "sup-2", "Startup flag defaults to on since v2", "Re-verified after the v2 launcher change.",
-            supersedes=[f"memory:{first['id']}"])["record"]
+            supersedes=[f"memory:{first['id']}"])
+        second = stored(self.module, second)
         self.assertEqual(second["supersedes"], [first["id"]])
         ids = [item["id"] for item in self.module.brain_search("startup flag")]
         self.assertIn(f"memory:{second['id']}", ids)
@@ -221,15 +228,15 @@ class SharedMemoryTests(unittest.TestCase):
         typo = self.module.memory_record("sup-3", "Unrelated note about the launcher", "Nothing to retire here really.",
                                          supersedes=["deadbeefdeadbeef", "sup-3"])
         self.assertEqual(typo["ignored_supersedes"], ["deadbeefdeadbeef", "sup-3"])
-        self.assertNotIn("supersedes", typo["record"])
+        self.assertNotIn("supersedes", stored(self.module, typo))
         # Explicit search still reads details, unlike the prompt hook.
-        self.assertTrue(any(item["id"] == f"memory:{typo['record']['id']}"
+        self.assertTrue(any(item["id"] == f"memory:{typo['id']}"
                             for item in self.module.brain_search("retire")))
 
     def test_records_join_the_graph_through_fail_closed_touches_edges(self):
         record = self.module.memory_record(
             "graph-1", "Hardened the app entrypoint", "Added the guard and the regression test.",
-            files=["/work/src/app.py", "README.md", "nowhere/else.py"])["record"]
+            files=["/work/src/app.py", "README.md", "nowhere/else.py"])
         mid = f"memory:{record['id']}"
         neighbors = self.module.brain_neighbors("agents:src/app.py")
         touching = [n for n in neighbors if n["id"] == mid]
@@ -252,7 +259,7 @@ class SharedMemoryTests(unittest.TestCase):
         links.append({"source": page["id"], "target": hub["id"], "type": "xlayer"})
         module = load_mcp(self.runtime, nodes=[hub, page, *leaves], links=links)
         record = module.memory_record("cap-1", "Refactored the hub module", "Split the hub into leaves.",
-                                      files=["/work/src/hub.py"])["record"]
+                                      files=["/work/src/hub.py"])
         vias = [n["via"] for n in module.brain_neighbors(hub["id"])]
         self.assertEqual(len(vias), 50)
         self.assertEqual(vias[:2], ["xlayer", "touches"])
@@ -345,7 +352,7 @@ class MissingLedgerModuleTests(unittest.TestCase):
             self.assertEqual(done.returncode, 0, done.stderr)
             result = json.loads(done.stdout)
             self.assertTrue(result["ok"])
-            self.assertEqual(result["resolved"], [])
+            self.assertEqual(result.get("resolved", []), [])
             self.assertIn("lifecycle.py is missing", done.stderr)
 
 class HookContractTests(unittest.TestCase):
@@ -907,6 +914,29 @@ class HookContractTests(unittest.TestCase):
         output = self.run_hook("asm-session-start.js", {"session_id": "s"}).stdout
         self.assertIn("Jobs: janitor FAILED", output)
         self.assertIn("claude exited 1", output)
+
+    def test_session_start_shows_the_proposal_count_only_when_it_moves(self):
+        jobs = self.jobs_runtime()
+        (jobs / "proposals").mkdir(exist_ok=True)
+        write = lambda n: (jobs / "proposals" / "run.json").write_text(
+            json.dumps({"proposals": [{"status": "pending"}] * n}), encoding="utf-8")
+        write(2)
+        self.assertIn("2 proposal(s) wait for review", self.run_hook("asm-session-start.js", {"session_id": "p1"}).stdout)
+        self.assertNotIn("proposal(s)", self.run_hook("asm-session-start.js", {"session_id": "p2"}).stdout)
+        write(3)
+        self.assertIn("3 proposal(s) wait for review", self.run_hook("asm-session-start.js", {"session_id": "p3"}).stdout)
+        # Reviewed down to zero and back to the same number: the new ones are announced.
+        write(0)
+        self.assertNotIn("proposal(s)", self.run_hook("asm-session-start.js", {"session_id": "p4"}).stdout)
+        write(3)
+        self.assertIn("3 proposal(s) wait for review", self.run_hook("asm-session-start.js", {"session_id": "p5"}).stdout)
+
+    def test_session_start_asks_for_one_record_per_finished_piece_of_work(self):
+        # "before the turn ends" made agents record every turn: 4,542 records, 3.4 per session.
+        (self.runtime / "brain.json").write_text(json.dumps({"generatedAt": "2026-08-25T00:00:00Z", "nodes": []}), encoding="utf-8")
+        output = self.run_hook("asm-session-start.js", {"session_id": "w1"}).stdout
+        self.assertNotIn("before the turn ends", output)
+        self.assertIn("not after every turn", output)
 
     def test_session_start_launches_due_jobs_in_the_background(self):
         jobs = self.jobs_runtime()
@@ -1740,7 +1770,7 @@ class RecordToleranceTests(unittest.TestCase):
                   '<parameter name="details">Root cause was a missing branch; verified with 12 tests.')
         result = self.module.memory_record(session_id="s-1", summary=leaked)
         self.assertTrue(result["ok"], result)
-        record = result["record"]
+        record = stored(self.module, result)
         self.assertEqual(record["summary"], "Fixed the parser for Hebrew input — תוקן")
         self.assertTrue(record["details"].startswith("Root cause was a missing branch"), record["details"])
         self.assertTrue(any("recovered" in warning for warning in result["warnings"]))
@@ -1749,14 +1779,14 @@ class RecordToleranceTests(unittest.TestCase):
         leaked = ('Summary text here</summary>\n<parameter name="details">Long enough details text.</details>\n'
                   '<parameter name="open_threads">["check the gate", "rerun the sweep"]</open_threads>')
         result = self.module.memory_record(session_id="s-2", summary=leaked)
-        record_id = result["record"]["id"]
-        self.assertEqual(result["record"]["open_threads"], ["check the gate", "rerun the sweep"])
+        record_id = stored(self.module, result)["id"]
+        self.assertEqual(stored(self.module, result)["open_threads"], ["check the gate", "rerun the sweep"])
         self.assertEqual(result["thread_ids"], [f"{record_id}#0", f"{record_id}#1"])
 
     def test_long_summary_moves_overflow_into_details(self):
         summary = "word " * 150
         result = self.module.memory_record(session_id="s-3", summary=summary, details="the original details")
-        record = result["record"]
+        record = stored(self.module, result)
         self.assertLessEqual(len(record["summary"]), 500)
         self.assertIn("the original details", record["details"])
         self.assertIn("word word", record["details"].split("\n\n")[0])
@@ -1771,7 +1801,7 @@ class RecordToleranceTests(unittest.TestCase):
         leaked = ('תוקן הפרסר — Fixed the parser</summary>\n<details>Root cause was a missing branch; verified.</details>\n'
                   '<files>["src/p.py"]</files>\n<open_threads>["check the gate"]</open_threads>')
         result = self.module.memory_record(session_id="s-6", summary=leaked)
-        record = result["record"]
+        record = stored(self.module, result)
         self.assertEqual(record["summary"], "תוקן הפרסר — Fixed the parser")
         self.assertEqual(record["details"], "Root cause was a missing branch; verified.")
         self.assertEqual(record["files"], ["src/p.py"])
@@ -1781,26 +1811,26 @@ class RecordToleranceTests(unittest.TestCase):
         summary = "Wrapped the log in <details><summary>Logs</summary> blocks for the report"
         result = self.module.memory_record(session_id="s-7", summary=summary,
                                            details="The report renders collapsed log blocks now.")
-        self.assertEqual(result["record"]["summary"], summary)
-        self.assertFalse(any("recovered" in warning for warning in result["warnings"]))
+        self.assertEqual(stored(self.module, result)["summary"], summary)
+        self.assertFalse(any("recovered" in warning for warning in result.get("warnings", [])))
 
     def test_a_leak_that_starts_in_details_is_recovered(self):
         details = 'Real details text for the next agent.</details>\n<parameter name="files">["a.py"]</parameter>'
         result = self.module.memory_record(session_id="s-8", summary="Changed the importer config", details=details)
-        self.assertEqual(result["record"]["details"], "Real details text for the next agent.")
-        self.assertEqual(result["record"]["files"], ["a.py"])
+        self.assertEqual(stored(self.module, result)["details"], "Real details text for the next agent.")
+        self.assertEqual(stored(self.module, result)["files"], ["a.py"])
 
     def test_details_that_quote_the_closing_tag_are_kept_whole(self):
         # `</details> <details>` in prose is never a leak: nothing is cut from an append-only store.
         details = "The old template closed </details> <details> twice; verified in Safari after the fix."
         result = self.module.memory_record(session_id="s-10", summary="Fixed the collapsible template", details=details)
-        self.assertEqual(result["record"]["details"], details)
+        self.assertEqual(stored(self.module, result)["details"], details)
 
     def test_a_leaked_agent_is_applied(self):
         result = self.module.memory_record(session_id="s-11", summary="Fixed the importer retry</summary>\n<agent>Codex</agent>",
                                            details="Verified the importer retry end to end on the host.")
-        self.assertEqual(result["record"]["agent"], "Codex")
-        self.assertEqual(result["record"]["summary"], "Fixed the importer retry")
+        self.assertEqual(stored(self.module, result)["agent"], "Codex")
+        self.assertEqual(stored(self.module, result)["summary"], "Fixed the importer retry")
 
     def test_duplicate_call_returns_the_stored_thread_ids(self):
         args = dict(session_id="s-9", summary="Changed one config value",
@@ -1809,6 +1839,26 @@ class RecordToleranceTests(unittest.TestCase):
         again = self.module.memory_record(**{**args, "open_threads": ["one", "two", "three"]})
         self.assertTrue(again["duplicate"])
         self.assertEqual(again["thread_ids"], first["thread_ids"])
+
+    def test_the_reply_names_the_record_without_echoing_it(self):
+        # It echoed the whole record back: a median 2.4k characters on each of 4,542 calls in 14 days.
+        reply = self.module.memory_record(session_id="s-12", summary="Changed one config value",
+                                          details="Changed and verified in the unit suite.", open_threads=["one"])
+        self.assertNotIn("record", reply)
+        self.assertEqual(reply["thread_ids"], [f"{reply['id']}#0"])
+        self.assertFalse([key for key, value in reply.items() if value in ([], None, "")], reply)
+
+    def test_one_string_is_accepted_where_a_list_belongs(self):
+        # 13 calls in 14 days failed MCP validation on this before reaching the server.
+        content = asyncio.run(self.module.mcp.call_tool("memory_record", {
+            "session_id": "s-13", "summary": "Changed one config value",
+            "details": "Changed and verified in the unit suite.",
+            "files": "src/app.py", "decisions": "keep it on", "open_threads": "rerun the sweep"}))
+        reply = json.loads(content[0].text)
+        record = stored(self.module, reply)
+        self.assertEqual(record["files"], ["src/app.py"])
+        self.assertEqual(record["decisions"], ["keep it on"])
+        self.assertEqual(record["open_threads"], ["rerun the sweep"])
 
     def test_session_and_summary_are_still_required(self):
         self.assertFalse(self.module.memory_record(session_id="", summary="Changed one config value")["ok"])
@@ -1829,7 +1879,7 @@ class ResolveProtocolTests(unittest.TestCase):
             session_id="s-1", summary="Built the importer, not deployed yet",
             details="Deploy waits for the owner; verified locally with the unit suite.",
             open_threads=["deploy the importer", "add the retry test"])
-        self.first = first["record"]["id"]
+        self.first = first["id"]
 
     def tearDown(self):
         self.temp.cleanup()
@@ -1847,7 +1897,7 @@ class ResolveProtocolTests(unittest.TestCase):
         self.assertEqual(len(result["resolved"]), 1)
         op = self.ledger()[0]
         self.assertEqual((op["op"], op["target"]), ("close_thread", {"kind": "thread", "id": f"{self.first}#0"}))
-        self.assertEqual(op["evidence"], [f"memory:{result['record']['id']}"])
+        self.assertEqual(op["evidence"], [f"memory:{result['id']}"])
         self.assertEqual(op["actor"]["kind"], "agent")
 
     def test_record_id_closes_all_its_threads_once(self):
@@ -1858,7 +1908,7 @@ class ResolveProtocolTests(unittest.TestCase):
         again = self.module.memory_record(
             session_id="s-3", summary="Confirmed the importer is finished",
             details="Nothing left open on the importer after the second check.", resolves=[self.first])
-        self.assertEqual(again["resolved"], [])
+        self.assertEqual(again.get("resolved", []), [])
         self.assertEqual(len(self.ledger()), 2)
 
     def test_vault_id_marks_the_page_done(self):
@@ -1883,7 +1933,7 @@ class ResolveProtocolTests(unittest.TestCase):
             session_id="s-2", summary="Closed nothing real here",
             details="Every id in resolves is unknown to the store.",
             resolves=["ffffffffffffffff#0", f"{self.first}#9", "vault:no-such-page", "garbage"])
-        self.assertEqual(result["resolved"], [])
+        self.assertEqual(result.get("resolved", []), [])
         self.assertEqual(len(result["ignored_resolves"]), 4)
         self.assertEqual(self.ledger(), [])
 
