@@ -101,7 +101,9 @@ function cleanCandidate(value) {
     .replace(/:\d+(?::\d+)?$/, '');
   // Shell commands pass `~/x` unexpanded; resolving it against cwd fabricated paths like
   // <cwd>/~/.asm/pending.jsonl that then entered the graph-matching pipeline as files.
-  return /^~(?:[\/\\]|$)/.test(cleaned) ? path.join(os.homedir(), cleaned.slice(1)) : cleaned;
+  if (/^~(?:[\/\\]|$)/.test(cleaned)) return path.join(os.homedir(), cleaned.slice(1));
+  // Git Bash on Windows names drives /c/…, which Node reads as C:\c\….
+  return process.platform === 'win32' ? cleaned.replace(/^\/([A-Za-z])(?:\/|$)/, (_, d) => `${d.toUpperCase()}:/`) : cleaned;
 }
 
 // Mutation targets that are never project files: device nodes, `date +%Y…` format strings
@@ -155,11 +157,12 @@ function existingRegularFile(value, cwd) {
   catch { return null; }
 }
 
-function mutationPath(value, cwd) {
+// `base` is where the shell stands after any `cd`; the junk test stays against the session cwd.
+function mutationPath(value, cwd, base = cwd) {
   const candidate = cleanCandidate(value);
   if (!candidate || candidate.includes('://') || candidate.startsWith('-')) return null;
   if (/[\0\r\n*?{}()[\]$=<>|]/.test(candidate)) return null;
-  const resolved = path.isAbsolute(candidate) ? candidate : path.resolve(cwd || process.cwd(), candidate);
+  const resolved = path.isAbsolute(candidate) ? candidate : path.resolve(base || process.cwd(), candidate);
   if (isJunkMutation(candidate, resolved, cwd)) return null;
   try {
     fs.statSync(resolved);
@@ -280,37 +283,67 @@ function redirectTargets(source, masked) {
 }
 
 // Command boundaries come from the masked text, so a `;` or `|` inside quotes or a heredoc
-// never starts a new command; each segment is taken from the heredoc-free view.
-function shellSegments(masked, unbodied) {
-  const segments = [];
+// never starts a new command. Masking keeps every index, so one [from, to) slices all views.
+function shellSegmentBounds(masked) {
+  const bounds = [];
   let from = 0;
   for (const match of masked.matchAll(/&&|\|\||[|;\n]/g)) {
-    segments.push(unbodied.slice(from, match.index));
+    bounds.push([from, match.index]);
     from = match.index + match[0].length;
   }
-  segments.push(unbodied.slice(from));
-  return segments;
+  bounds.push([from, masked.length]);
+  return bounds;
+}
+
+// Where `cd` leaves the shell. null once that cannot be known (`cd $DIR`, `cd -`): a relative
+// write after it is skipped rather than guessed into the session cwd.
+function cdTarget(arg, dir) {
+  if (arg === undefined) return os.homedir();
+  if (/[$`*?]/.test(arg)) return null; // before cleanCandidate, which strips a leading backtick
+  const target = cleanCandidate(arg);
+  if (!target || target === '-') return null;
+  if (path.isAbsolute(target)) return target;
+  return dir === null ? null : path.resolve(dir || process.cwd(), target);
 }
 
 function shellMutationPaths(command, cwd) {
   const mutated = [];
+  let dir = cwd;
+  const outer = []; // a `cd` inside ( … ) or $( … ) ends with it
+  const known = (value) => dir !== null || path.isAbsolute(cleanCandidate(value));
   const push = (value) => {
-    const resolved = mutationPath(value, cwd);
+    const resolved = known(value) ? mutationPath(value, cwd, dir) : null;
     if (resolved && !mutated.includes(resolved)) mutated.push(resolved);
   };
 
   const source = String(command || '');
   const masked = maskShellData(source);
-  for (const target of redirectTargets(source, masked)) push(target);
+  const unbodied = maskShellData(source, false);
 
   // Deliberately recognize a narrow set of shell programs with unambiguous file
   // mutation semantics. Unknown commands still produce live read/access paths but do
   // not create a false memory-gate marker.
   const mutatingCommands = new Set(['rm', 'unlink', 'touch', 'truncate', 'mv', 'cp', 'install', 'tee', 'sed', 'perl']);
-  for (const segment of shellSegments(masked, maskShellData(source, false))) {
-    const words = shellWords(segment);
+  for (const [from, to] of shellSegmentBounds(masked)) {
+    const segment = masked.slice(from, to);
+    for (const _ of segment.match(/\(/g) || []) outer.push(dir);
+    const words = shellWords(unbodied.slice(from, to));
+    // `cd x & …` runs in the background and moves nothing here, so it keeps the old reading.
+    if (path.basename((words[0] || '').replace(/^\(+/, '')) === 'cd' && !/(?:^|[^>&])&(?![&>])/.test(segment)) {
+      // `cd x 2>/dev/null`: a redirect is opened before cd runs, so it lands in the old dir.
+      for (const target of redirectTargets(source.slice(from, to), segment)) push(target);
+      dir = cdTarget(words.slice(1).find((w) => !/^-./.test(w) && !/^\d*[<>]/.test(w)), dir); // `cd -P x`, `cd -- x`
+    } else {
+      for (const target of redirectTargets(source.slice(from, to), segment)) push(target);
+      mutatingCommand(words);
+    }
+    for (const _ of segment.match(/\)/g) || []) if (outer.length) dir = outer.pop();
+  }
+  return mutated;
+
+  function mutatingCommand(words) {
     const commandIndex = words.findIndex((word) => mutatingCommands.has(path.basename(word)));
-    if (commandIndex < 0) continue;
+    if (commandIndex < 0) return;
     const program = path.basename(words[commandIndex]);
     const args = words.slice(commandIndex + 1);
     const operands = args.filter((arg) => arg !== '--' && !arg.startsWith('-'));
@@ -329,13 +362,12 @@ function shellMutationPaths(command, cwd) {
       const inPlace = args.some((arg) => arg === '-i' || arg.startsWith('-i') || arg === '--in-place' || arg.startsWith('--in-place='));
       if (inPlace) {
         for (const operand of operands) {
-          const existing = existingRegularFile(operand, cwd);
+          const existing = known(operand) && existingRegularFile(operand, dir);
           if (existing) push(existing);
         }
       }
     }
   }
-  return mutated;
 }
 
 function pathsFromInput(tool, input, cwd = '') {
