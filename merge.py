@@ -152,6 +152,60 @@ def last2(rel: str) -> str:
     return "/".join(parts[-2:])
 
 
+# A file named in a page body: `a/b/c.py`, `c.service.ts`. URLs are removed before matching.
+# ASCII only, so a Hebrew prefix glued with a hyphen ("ב-merge.py") is not part of the name;
+# an absolute or ~ path matches whole and resolves on its tail.
+MENTION = re.compile(r"(?<![A-Za-z0-9_./~-])((?:~?/)?(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*\.[A-Za-z][A-Za-z0-9]{0,5})(?![A-Za-z0-9_/-])")
+URL = re.compile(r"\w+://\S+")
+DAILY_PAGE = re.compile(r"^vault:daily-\d{4}-\d{2}-\d{2}$")
+
+
+def mention_edges(bodies: dict[str, str], nodes: dict[str, dict]) -> list[dict]:
+    """xlayer edges from each page to the mapped files its body names.
+
+    Until these existed a page reached a file only through frontmatter `resource`/`related`
+    (91 edges), so brain_context returned no vault page in 826 calls out of 826. A name links
+    only when it points at exactly one mapped file: `index.ts` or `README.md` match dozens and
+    link nothing. Daily notes copy every memory record, so they never link.
+    """
+    by_last2: dict[str, set[str]] = defaultdict(set)
+    by_name: dict[str, set[str]] = defaultdict(set)
+    for nid, n in nodes.items():
+        if n.get("kind") == "file":
+            by_last2[last2(n["path"])].add(nid)
+            by_name[n["path"].split("/")[-1]].add(nid)
+    edges = []
+    for vid, body in bodies.items():
+        meta = nodes.get(vid, {}).get("meta") or {}
+        if DAILY_PAGE.match(vid) or meta.get("type") == "daily-note":
+            continue
+        found: set[str] = set()
+        text = URL.sub(" ", body)
+        lowered = text.lower()
+        named: dict[str, bool] = {}
+
+        def names_project(project: str) -> bool:
+            if project not in named:
+                named[project] = bool(re.search(
+                    rf"(?<![a-z0-9_-]){re.escape(project)}(?![a-z0-9_-])", lowered))
+            return named[project]
+
+        for raw in MENTION.findall(text):
+            name = norm(raw).lstrip("./~-")
+            if "/" in name:
+                hits = {f for f in by_last2.get(last2(name), ())
+                        if (path := nodes[f]["path"]) == name or path.endswith("/" + name)
+                        or name.endswith("/" + path)}
+            else:
+                # A bare name is unique only among mapped files: `dev.sh` in a page about an
+                # unmapped tool is not pracopost's dev.sh. The page has to name the project too.
+                hits = {f for f in by_name.get(name, ()) if names_project(nodes[f]["path"].split("/")[0])}
+            if len(hits) == 1:
+                found |= hits
+        edges.extend({"source": vid, "target": fid, "type": "xlayer"} for fid in sorted(found))
+    return edges
+
+
 IGNORED_VAULT_PARTS = {".git", ".obsidian", ".trash", "node_modules"}
 
 
@@ -316,6 +370,20 @@ def main() -> None:
         page_files = {}
         print("no vault configured (or okf/catalog.json missing) — building a code-only brain")
 
+    # Page bodies, read once: they link pages to the files they name and feed the body index.
+    front = re.compile(r"\A---\n.*?\n---\n", re.S)
+    bodies: dict[str, str] = {}
+    unreadable = 0
+    for nid, source in sorted(page_files.items()):
+        try:
+            bodies[nid] = front.sub("", source.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            unreadable += 1            # a note deleted between the scan and here
+    linked = {(e["source"], e["target"]) for e in links if e["type"] == "xlayer"}
+    mentions = [e for e in mention_edges(bodies, nodes) if (e["source"], e["target"]) not in linked]
+    links.extend(mentions)
+    xlayer_count += len(mentions)
+
     # drop links pointing at unknown nodes (safety)
     links = [e for e in links if e["source"] in nodes and e["target"] in nodes]
     described = describe_directories(nodes, links)
@@ -347,16 +415,9 @@ def main() -> None:
     # Word sets, not prose: the server needs the set to match against, and deduplicating
     # inside a page is most of the size saving. Kept out of brain.json because the 3D UI
     # and the prompt hook both parse that file and neither one searches bodies.
-    front = re.compile(r"\A---\n.*?\n---\n", re.S)
     pages_index: dict[str, list[str]] = {}
-    unreadable = 0
-    for nid, source in sorted(page_files.items()):
-        try:
-            body = source.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            unreadable += 1            # a note deleted between the scan and here
-            continue
-        words = field_words(front.sub("", body))
+    for nid, body in bodies.items():
+        words = field_words(body)
         if words:
             pages_index[nid] = sorted(words)
     (ROOT / "data/brain.pages.json").write_text(
