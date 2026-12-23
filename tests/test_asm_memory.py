@@ -844,6 +844,23 @@ class HookContractTests(unittest.TestCase):
             str(project / "notes.md"), str(project / "sub" / "a.txt"), str(project / "abs.txt"),
         ])
 
+    @unittest.skipUnless(sys.platform == "win32", "Git Bash drive paths exist only on Windows")
+    def test_shell_mutation_marker_reads_git_bash_drive_paths(self):
+        # Git Bash writes C:\x as /c/x, which Node resolved to C:\c\x.
+        base = Path(self.temp.name).resolve()
+        project = base / "project"
+        (project / "sub").mkdir(parents=True)
+        bash = "/" + project.drive[0].lower() + project.as_posix()[2:]  # C:/x/project -> /c/x/project
+        self.run_hook("asm-activity-hook.js", {
+            "session_id": "claude-drive-1",
+            "tool_name": "Bash",
+            "tool_input": {"command": f"cd {bash}/sub && touch a.txt; echo x > {bash}/b.txt"},
+            "cwd": str(base),
+        })
+        marker = json.loads((self.runtime / "sessions" / "claude-drive-1.json").read_text(encoding="utf-8"))
+        self.assertEqual([os.path.normcase(os.path.normpath(f)) for f in marker["files"]],
+                         [os.path.normcase(str(project / "sub" / "a.txt")), os.path.normcase(str(project / "b.txt"))])
+
     def test_shell_mutation_marker_never_guesses_a_cd_it_cannot_follow(self):
         # A cd inside ( … ) ends with it; options are not the directory; `cd x &` runs elsewhere.
         base = Path(self.temp.name)
