@@ -284,7 +284,9 @@ def configure(home: Path, runtime: Path, uv_bin: str, include_legacy_kimi: bool 
 
     # Claude's user-scoped MCP registry is JSON, so merge it atomically instead
     # of deleting a working registration before invoking `claude mcp add`.
-    merge_mcp(documents["claude_mcp"], standard_entry.copy())
+    # alwaysLoad keeps the ASM tools out of tool search: almost every session uses them,
+    # and loading them through ToolSearch cost one extra round trip each (2,066 in 14 days).
+    merge_mcp(documents["claude_mcp"], mcp_entry(uv_bin, runtime, alwaysLoad=True))
 
     codex = documents["codex"]
     codex["description"] = "ASM lifecycle hooks for shared cross-agent memory."

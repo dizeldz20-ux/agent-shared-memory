@@ -91,6 +91,7 @@ class AgentIntegrationConfigTests(unittest.TestCase):
         self.assertEqual(claude_mcp["theme"], "preserved")
         self.assertIn("user-server", claude_mcp["mcpServers"])
         self.assertEqual(claude_mcp["mcpServers"]["asm"]["args"][2], str(self.runtime))
+        self.assertIs(claude_mcp["mcpServers"]["asm"]["alwaysLoad"], True)
 
         for relative in (
             ".gemini/settings.json",
