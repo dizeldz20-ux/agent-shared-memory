@@ -1142,6 +1142,19 @@ def brain_path(from_id: str, to_id: str) -> list[dict]:
     return list(reversed(path))
 
 
+ACCESS_KEYS = ("ts", "agent", "tool", "phase", "session", "operation_id")
+VAULT_PAGES_CAP = 8
+
+
+def _brief_access(events: list[dict]) -> list[dict]:
+    """Who touched the file and when. The path and node are the question itself and the rest
+    is bookkeeping: full rows made recent_access 5.1k of a median 9.5k-char answer."""
+    finished = {e.get("operation_id") for e in events if e.get("phase") == "finish"} - {"", None}
+    rows = [{key: e[key] for key in ACCESS_KEYS if key in e} for e in events
+            if not (e.get("phase") == "start" and e.get("operation_id") in finished)]
+    return rows[-5:]
+
+
 @mcp.tool()
 def brain_context(file_path: str) -> dict:
     """THE tool to call before touching a file: given an absolute or relative file path,
@@ -1160,20 +1173,31 @@ def brain_context(file_path: str) -> dict:
         _note_usage(nid)
         result["node"] = brief(nid)
         life = ledger_fold(_ledger_ops(), [])
-        for nb, et in neighbors_of(nid)[:80]:
-            b = {**brief(nb), "via": et}
+        seen: set[str] = set()
+        for nb, et in neighbors_of(nid):
+            if nb in seen:
+                continue  # a page linked by frontmatter and by its body is one page
+            seen.add(nb)
             if NODES[nb]["layer"] == "vault":
                 entry = _page_lifecycle(nb, life) if NODES[nb].get("kind") == "page" else None
                 if entry and entry["state"] == "retired":
                     continue
-                result["vault_pages"].append(_marked(b, entry))
-            elif NODES[nb]["kind"] == "file":
-                result["code_neighbors"].append(b)
-        result["code_neighbors"] = result["code_neighbors"][:15]
+                result["vault_pages"].append(_marked({**brief(nb), "via": et}, entry))
+            elif NODES[nb]["kind"] == "file" and len(result["code_neighbors"]) < 15:
+                result["code_neighbors"].append({**brief(nb), "via": et})
+        # A hub file is named by dozens of pages: the curated and the newest first, and a count.
+        def meta(page: dict) -> dict:
+            return NODES[page["id"]].get("meta") or {}
+
+        pages = sorted(result["vault_pages"], key=lambda page: str(meta(page).get("updatedAt") or ""), reverse=True)
+        pages.sort(key=lambda page: not meta(page).get("curated"))
+        result["vault_pages"] = pages[:VAULT_PAGES_CAP]
+        if len(pages) > VAULT_PAGES_CAP:
+            result["vault_pages_more"] = len(pages) - VAULT_PAGES_CAP
     else:
         result["note"] = ("no unambiguous node for this path — pass more path segments "
                           "(e.g. src/pkg/file.py) or use brain_search")
-    result["recent_access"] = recent_access(file_path, nid)
+    result["recent_access"] = _brief_access(recent_access(file_path, nid))
     target = norm(file_path)
     result["shared_memory"] = [
         record_brief(record) for record in reversed(memory_records())

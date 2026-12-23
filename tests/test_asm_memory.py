@@ -1486,6 +1486,80 @@ def load_merge():
 
 
 @unittest.skipUnless((PROJECT / "sources.json").exists(), "merge.py needs a local sources.json")
+class MentionEdgesTests(unittest.TestCase):
+    """brain_context returned no vault page in 826 calls out of 826: a page reached a file only
+    through frontmatter. A page now links to every mapped file its body names unambiguously."""
+
+    def test_a_page_links_to_the_files_its_body_names_and_nothing_ambiguous(self):
+        merge = load_merge()
+        files = ["app/src/scenes.service.ts", "app/src/index.ts", "web/src/index.ts",
+                 "app/scripts/dev.sh", "tool/server/api.py", "other/server/api.py"]
+        nodes = {f"agents:{p}": {"id": f"agents:{p}", "kind": "file", "path": p} for p in files}
+        nodes["vault:app-rule"] = {"id": "vault:app-rule", "kind": "page", "meta": {}}
+        nodes["vault:daily-2026-12-23"] = {"id": "vault:daily-2026-12-23", "kind": "page", "meta": {}}
+        bodies = {
+            "vault:app-rule": (
+                "In `scenes.service.ts` the app validates keys; see tool/server/api.py and "
+                "src/index.ts. Run dev.sh. https://github.com/x/other/server/api.py"),
+            "vault:daily-2026-12-23": "Changed app/src/scenes.service.ts",
+        }
+        targets = sorted(e["target"] for e in merge.mention_edges(bodies, nodes))
+        # Bare names link because the page names "app"; tool/server/api.py is unique by path;
+        # src/index.ts matches two projects; the URL is not a mention; daily notes never link.
+        self.assertEqual(targets, ["agents:app/scripts/dev.sh", "agents:app/src/scenes.service.ts",
+                                   "agents:tool/server/api.py"])
+
+    def test_a_bare_name_needs_the_page_to_name_its_project(self):
+        merge = load_merge()
+        nodes = {"agents:pracopost/scripts/dev.sh": {"id": "agents:pracopost/scripts/dev.sh",
+                                                     "kind": "file", "path": "pracopost/scripts/dev.sh"},
+                 "vault:webui": {"id": "vault:webui", "kind": "page", "meta": {}}}
+        bodies = {"vault:webui": "uvicorn fell on extra arguments (dev.sh open_webui ...)"}
+        self.assertEqual(merge.mention_edges(bodies, nodes), [])
+        # "app" inside "whatsapp" is not the project app.
+        nodes["agents:app/run.sh"] = {"id": "agents:app/run.sh", "kind": "file", "path": "app/run.sh"}
+        self.assertEqual(merge.mention_edges({"vault:webui": "the whatsapp run.sh"}, nodes), [])
+
+    def test_absolute_home_and_hebrew_prefixed_names_resolve_on_a_path_boundary(self):
+        merge = load_merge()
+        files = ["merge-tool/merge.py", "web/src/index.ts", "app/src/a.ts"]
+        nodes = {f"agents:{p}": {"id": f"agents:{p}", "kind": "file", "path": p} for p in files}
+        nodes["vault:p"] = {"id": "vault:p", "kind": "page", "meta": {}}
+        bodies = {"vault:p": ("Edit /Users/x/Projects/app/src/a.ts and ~/work/web/src/index.ts; "
+                              "ב-merge.py של merge-tool; also x-web/src/index.ts.")}
+        self.assertEqual(sorted(e["target"] for e in merge.mention_edges(bodies, nodes)),
+                         ["agents:app/src/a.ts", "agents:merge-tool/merge.py", "agents:web/src/index.ts"])
+        nodes["agents:x-web/src/index.ts"] = {"id": "agents:x-web/src/index.ts", "kind": "file",
+                                              "path": "x-web/src/index.ts"}
+        targets = sorted(e["target"] for e in merge.mention_edges(bodies, nodes))
+        self.assertIn("agents:x-web/src/index.ts", targets)
+        self.assertIn("agents:web/src/index.ts", targets)
+
+
+class BrainContextPagesTests(unittest.TestCase):
+    """A hub file is named by dozens of pages once bodies link: the answer stays bounded."""
+
+    def test_pages_are_deduplicated_ranked_and_capped(self):
+        nodes = [{"id": "agents:src/app.py", "label": "app.py", "layer": "agents", "kind": "file",
+                  "path": "src/app.py", "abs": "/work/src/app.py"}]
+        links = []
+        for i in range(12):
+            meta = {"description": f"page {i}", "updatedAt": f"2026-12-{i + 1:02d}"}
+            if i == 0:
+                meta["curated"] = True
+            nodes.append({"id": f"vault:p{i:02d}", "label": f"P{i}", "layer": "vault", "kind": "page",
+                          "path": f"wiki/p{i}.md", "meta": meta})
+            links.append({"source": f"vault:p{i:02d}", "target": "agents:src/app.py", "type": "xlayer"})
+        links.append({"source": "vault:p05", "target": "agents:src/app.py", "type": "xlayer"})
+        with tempfile.TemporaryDirectory() as temp:
+            context = load_mcp(Path(temp), nodes=nodes, links=links).brain_context("/work/src/app.py")
+        ids = [page["id"] for page in context["vault_pages"]]
+        self.assertEqual(ids, ["vault:p00", "vault:p11", "vault:p10", "vault:p09", "vault:p08",
+                               "vault:p07", "vault:p06", "vault:p05"])
+        self.assertEqual(context["vault_pages_more"], 4)
+
+
+@unittest.skipUnless((PROJECT / "sources.json").exists(), "merge.py needs a local sources.json")
 class UnindexedNotesTests(unittest.TestCase):
     def test_empty_notes_never_become_brain_nodes(self):
         # Obsidian creates an empty note for every click on a link it cannot resolve; eight of them
@@ -2296,6 +2370,18 @@ class OfflineRecallTests(unittest.TestCase):
         context = self.mcp.brain_context("/work/src/app.py")
         self.assertEqual(
             [e["operation_id"] for e in context["recent_access"]], ["op-ctx"])
+
+    def test_brain_context_reports_who_and_when_not_the_bookkeeping(self):
+        # Full rows made recent_access 5.1k of a median 9.5k-char answer.
+        for phase in ("start", "finish"):
+            self.buffer({
+                "ts": 1789000007.0 if phase == "start" else 1789000008.0, "tool": "Edit",
+                "cwd": "/work", "session": "s1", "agent": "Claude Code", "paths": ["/work/src/app.py"],
+                "file_access": True, "phase": phase, "operation_id": "op-pair",
+            })
+        rows = self.mcp.brain_context("/work/src/app.py")["recent_access"]
+        self.assertEqual(rows, [{"ts": 1789000008.0, "agent": "Claude Code", "tool": "Edit",
+                                 "phase": "finish", "session": "s1", "operation_id": "op-pair"}])
 
 
 class BufferDrainTests(unittest.TestCase):
