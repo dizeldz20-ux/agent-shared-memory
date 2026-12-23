@@ -286,7 +286,29 @@ function saveLedger(file, ledger, injectedIds) {
 // Field weights are the gate; IDF is the ranking. A generic token such as `index.ts`
 // (228 files) or a product name mapped three times still counts as evidence for
 // the two-hit rule, but it no longer outranks a token that lands on a handful of nodes.
-function scoreCandidates(candidates, tokens, PAGE_WORDS = {}) {
+// A prompt that names a mapped project ("knx-programmer") is about that project. IDF read the
+// name as common, because it lands on every file of the project, and ranked it 40th behind
+// two generic Hebrew words in unrelated page bodies; a scope name now ranks as a rare word and
+// is as deliberate as an alias.
+function scopeTokens(tokens, nodes) {
+  const projects = new Set();
+  for (const n of nodes) {
+    if (n.kind === 'dir' && String(n.id).includes(':project:')) {
+      const name = String(n.label || '').toLowerCase();
+      if (cp(name) >= 4 && name !== 'node_modules') projects.add(name);
+    }
+  }
+  // A pasted absolute path names its project as one segment of a single token.
+  return new Set(tokens.flatMap((t) => [t, ...t.split('/')]).filter((t) => projects.has(t)));
+}
+
+// A token shaped like a file or a path: `src/app.py`, `knx-programmer/src`. Not a date
+// (12/09/2026), a version (2.1.346), `and/or` or a bare domain: each reduces to one generic
+// word once parts under three characters drop, and matched unrelated nodes.
+const FILE_EXT = /\.(?:py|ts|tsx|js|jsx|mjs|cjs|mts|json|md|sh|sql|ya?ml|toml|css|scss|html|swift|kt|java|rb|go|rs|vue|svelte|ps1|plist|ini|xml|csv|env)$/i;
+const pathLike = (t) => FILE_EXT.test(t) || t.split('/').filter((part) => /\p{L}{3}/u.test(part)).length >= 2;
+
+function scoreCandidates(candidates, tokens, PAGE_WORDS = {}, scope = new Set()) {
   const specific = new Set(tokens.filter((t) => /[./]/.test(t) || cp(t) >= 8));
   const df = new Map();
   const scored = [];
@@ -298,6 +320,7 @@ function scoreCandidates(candidates, tokens, PAGE_WORDS = {}) {
   const partsByToken = new Map(tokens.map((t) => [t, [...queryParts(t)]]));
   for (const n of candidates) {
     if (n.kind === 'root') continue; // dirs carry a generated overview since merge.py described them
+    if (String(n.id).includes(':project:')) continue; // the project the prompt names, said back
     const meta = n.meta || {};
     const rawAliases = (Array.isArray(meta.aliases) ? meta.aliases : [meta.aliases || '']).join(' ');
     const blob = (`${n.label || ''} ${n.path || ''} ${meta.description || ''} `
@@ -329,15 +352,18 @@ function scoreCandidates(candidates, tokens, PAGE_WORDS = {}) {
       if (covers(desc, parts)) s += 1;
       if (covers(path, parts)) s += 1;
       if (covers(extra, parts)) s += 1;
+      const inFields = s > 0;
       if (body && bodyCovers(body, parts)) s += BODY_WEIGHT;
       if (s) {
         score += s;
-        matched++;
-        hits.push([t, s]);
+        // A word somewhere in a page body is evidence for ranking, not for the two-hit gate:
+        // two generic words ("הבאג", "במסך") meet in hundreds of bodies by chance.
+        if (inFields) matched++;
+        hits.push([t, s, inFields]);
         df.set(t, (df.get(t) || 0) + 1);
         // An alias is a name a human gave the page on purpose, so one hit on it is as
         // deliberate as a filename — Hebrew names rarely reach the 8-char bar otherwise.
-        if (covers(aliases, parts)
+        if (covers(aliases, parts) || (scope.has(t) && inFields)
             || (specific.has(t) && (covers(label, parts) || covers(path, parts) || covers(tags, parts)))) {
           strong = true;
         }
@@ -354,7 +380,7 @@ function scoreCandidates(candidates, tokens, PAGE_WORDS = {}) {
   for (const item of scored) {
     let rank = 0;
     for (const [t, s] of item.hits) {
-      const d = df.get(t) || 0;
+      const d = scope.has(t) ? 1 : df.get(t) || 0;
       rank += s * Math.log((total - d + 0.5) / (d + 0.5) + 1);
     }
     item.rank = rank * (item.knowledge ? 1.25 : 1) * (item.n.weight || 1);
@@ -385,10 +411,18 @@ process.stdin.on('end', () => {
     const records = readRecords();
     const lifeState = loadLifecycle(records);
     const candidates = [...recallableNodes(loadNodes(), lifeState), ...loadMemory(records, lifeState)];
-    const scored = scoreCandidates(candidates, tokens, loadPages());
+    const scope = scopeTokens(tokens, candidates);
+    const queried = [...new Set([...tokens, ...scope])]; // a project named inside a path is asked for too
+    const scored = scoreCandidates(candidates, queried, loadPages(), scope);
+    // Only a prompt that names something injects: a mapped project, or a path or file name.
+    // (A page alias as the anchor added 234 items on the same prompts, 7 of them on topic.)
+    // Replayed on 300 real prompts, the two-word rule fired on 95% of them and 11% of its items
+    // were about the project the agent then worked in; anchored, it fires on 25% at 30%. It does
+    // miss most exact hits (25 -> 8): the ASM tools load upfront, so the agent asks brain_search.
+    const anchors = new Set([...scope, ...tokens.filter(pathLike)]);
     // Cooled nodes drop out before the cut, so the next-best node takes the slot.
     const top = scored
-      .filter((h) => h.score >= MIN_SCORE && !cooled(ledger, h.n.id))
+      .filter((h) => h.score >= MIN_SCORE && !cooled(ledger, h.n.id) && h.hits.some(([t, , inFields]) => inFields && anchors.has(t)))
       .slice(0, MAX_HITS);
 
     if (ledgerFile && (top.length || Object.keys(ledger.entries).length)) {

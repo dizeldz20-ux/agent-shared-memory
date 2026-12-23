@@ -664,14 +664,20 @@ class HookContractTests(unittest.TestCase):
         })
         self.assertFalse((self.runtime / "sessions" / "cursor-shell-read-only-1.json").exists())
 
+    @staticmethod
+    def project(name: str) -> dict:
+        """A mapped project's index row: naming it is what lets a prompt inject."""
+        return {"i": f"agents:project:{name}", "l": name, "k": "dir", "p": name, "d": "", "t": []}
+
     def write_index(self):
         (self.runtime / "brain.index.json").write_text(json.dumps([
+            self.project("widget"), self.project("sweeper"),
             {"i": "vault:app-rule", "l": "App rule", "k": "page", "p": "wiki/app-rule.md",
              "d": "Important regression rule for widget startup", "t": ["app"]},
             {"i": "vault:other-rule", "l": "Other rule", "k": "page", "p": "wiki/other-rule.md",
              "d": "Unrelated deployment checklist", "t": ["ops"]},
             {"i": "vault:scanner", "l": "Scanner", "k": "page", "p": "wiki/scanner.md",
-             "d": "AWS fleet monitor", "t": ["ops"], "a": ["סורק"]},
+             "d": "AWS fleet monitor of the sweeper", "t": ["ops"], "a": ["סורק"]},
         ], ensure_ascii=False), encoding="utf-8")
 
     def test_prompt_recall_matches_hebrew_aliases_and_fresh_memory_records(self):
@@ -682,11 +688,13 @@ class HookContractTests(unittest.TestCase):
             "details": "x" * 3000, "files": ["src/widget.ts"], "decisions": [],
             "open_threads": ["Re-run the deploy on staging"],
         }) + "\n", encoding="utf-8")
-        hebrew = self.run_hook("asm-prompt-recall.js", {"prompt": "תבדוק את הסורק ב-AWS"}).stdout
+        hebrew = self.run_hook("asm-prompt-recall.js", {"prompt": "תבדוק את הסורק של sweeper ב-AWS"}).stdout
         self.assertIn("vault:scanner", hebrew)
         self.assertNotIn("vault:app-rule", hebrew)
-        # One alias hit stands alone: the two-hit rule is for coincidences, not curated names.
-        self.assertIn("vault:scanner", self.run_hook("asm-prompt-recall.js", {"prompt": "תבדוק את הסורק"}).stdout)
+        self.assertNotIn("agents:project:sweeper", hebrew, "the named project is not said back")
+        # Nothing named, nothing injected: an alias alone added 234 items on 300 real prompts and
+        # 7 of them were on topic. brain_search still matches the alias.
+        self.assertEqual(self.run_hook("asm-prompt-recall.js", {"prompt": "תבדוק את הסורק"}).stdout, "")
         fresh = self.run_hook("asm-prompt-recall.js", {"prompt": "widget deploy staging"}).stdout
         self.assertIn("memory:abc123 — Widget deploy pipeline repaired", fresh)
         # One long word that merely appears in a summary is not evidence (it was: the summary
@@ -706,6 +714,56 @@ class HookContractTests(unittest.TestCase):
         append_op(self.runtime / "lifecycle.jsonl",
                   {"reason": "test", "actor": {"kind": "owner", "name": "test"}, "mode": "approved", **fields})
 
+    def test_a_named_project_outranks_generic_words_in_other_bodies(self):
+        # Live, "תתקן את הבאג במסך ההגדרות של knx-programmer" injected five pages about voice
+        # cloning and QA rounds on the body words הבאג/במסך; the project itself ranked 40th.
+        (self.runtime / "brain.index.json").write_text(json.dumps([
+            self.project("knx-programmer"),
+            {"i": "vault:voice-cloning", "l": "Voice cloning", "k": "page", "p": "wiki/voice.md",
+             "d": "Cloned voice never reached the engine", "t": []},
+        ], ensure_ascii=False), encoding="utf-8")
+        (self.runtime / "brain.pages.json").write_text(json.dumps(
+            {"vault:voice-cloning": sorted(["הבאג", "במסך", "תתקן"])}, ensure_ascii=False), encoding="utf-8")
+        (self.runtime / "memory.jsonl").write_text(json.dumps({
+            "id": "k000000000000001", "created_at": "2026-12-01T09:00:00+02:00", "agent": "Claude Code",
+            "summary": "knx-programmer: site settings screen saves the SSH port", "details": "",
+            "files": ["Projects/knx-programmer/src/sites/sites.controller.ts"], "decisions": [], "open_threads": [],
+        }, ensure_ascii=False) + "\n", encoding="utf-8")
+        out = self.run_hook("asm-prompt-recall.js", {"prompt": "תתקן את הבאג במסך ההגדרות של knx-programmer"}).stdout
+        self.assertIn("memory:k000000000000001", out)
+        self.assertNotIn("vault:voice-cloning", out)
+        self.assertEqual(self.run_hook("asm-prompt-recall.js", {"prompt": "תתקן את הבאג במסך"}).stdout, "")
+
+    def test_only_file_or_path_shaped_tokens_and_field_hits_anchor(self):
+        (self.runtime / "brain.index.json").write_text(json.dumps([
+            self.project("knx-programmer"),
+            {"i": "agents:sweeper/src/scan.ts", "l": "scan.ts", "k": "file", "p": "sweeper/src/scan.ts", "d": "", "t": []},
+            {"i": "vault:release", "l": "Release calendar", "k": "page", "p": "wiki/release.md",
+             "d": "release calendar 2026", "t": []},
+            {"i": "vault:voice", "l": "Voice cloning", "k": "page", "p": "wiki/voice.md",
+             "d": "settings screen for the cloned voice", "t": []},
+        ]), encoding="utf-8")
+        (self.runtime / "brain.pages.json").write_text(json.dumps({"vault:voice": ["knx-programmer"]}), encoding="utf-8")
+        self.assertIn("agents:sweeper/src/scan.ts",
+                      self.run_hook("asm-prompt-recall.js", {"prompt": "fix the bug in scan.ts"}).stdout)
+        # A date or a version is not a path: "12/09/2026" reduces to the word 2026.
+        for prompt in ("release calendar on 12/09/2026", "release calendar for 2.1.2026"):
+            self.assertEqual(self.run_hook("asm-prompt-recall.js", {"prompt": prompt}).stdout, "", prompt)
+        # The project named only in a page body is no anchor for that page.
+        self.assertNotIn("vault:voice", self.run_hook(
+            "asm-prompt-recall.js", {"prompt": "settings screen of knx-programmer"}).stdout)
+
+    def test_a_pasted_absolute_path_names_its_project(self):
+        (self.runtime / "brain.index.json").write_text(json.dumps([self.project("knx-programmer")]), encoding="utf-8")
+        (self.runtime / "memory.jsonl").write_text(json.dumps({
+            "id": "k000000000000002", "created_at": "2026-12-01T09:00:00+02:00", "agent": "Claude Code",
+            "summary": "knx-programmer: site settings screen saves the SSH port", "details": "",
+            "files": ["Projects/knx-programmer/src/sites/sites.controller.ts"], "decisions": [], "open_threads": [],
+        }) + "\n", encoding="utf-8")
+        out = self.run_hook("asm-prompt-recall.js", {
+            "prompt": "fix /Users/x/Desktop/Projects/knx-programmer/src/sites/sites.controller.ts"}).stdout
+        self.assertIn("memory:k000000000000002", out)
+
     def test_prompt_recall_never_injects_daily_notes(self):
         (self.runtime / "brain.index.json").write_text(json.dumps([
             {"i": "vault:daily-2026-09-01", "l": "2026-09-01", "k": "page", "p": "wiki/daily/2026-09-01.md",
@@ -714,7 +772,8 @@ class HookContractTests(unittest.TestCase):
         self.assertEqual(self.run_hook("asm-prompt-recall.js", {"prompt": "zebra migration budget review"}).stdout, "")
 
     def test_prompt_recall_ignores_closed_threads_and_retired_records(self):
-        (self.runtime / "brain.index.json").write_text("[]", encoding="utf-8")
+        (self.runtime / "brain.index.json").write_text(
+            json.dumps([self.project("harbor"), self.project("gateway")]), encoding="utf-8")
         now = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime())
         records = [
             {"id": "d000000000000001", "created_at": now, "summary": "Harbor work", "decisions": [],
@@ -733,7 +792,7 @@ class HookContractTests(unittest.TestCase):
                          self.run_hook("asm-prompt-recall.js", {"prompt": "gateway rollout deployed", "session_id": "h3"}).stdout)
 
     def test_prompt_recall_reads_the_clock_from_ASM_NOW(self):
-        (self.runtime / "brain.index.json").write_text("[]", encoding="utf-8")
+        (self.runtime / "brain.index.json").write_text(json.dumps([self.project("lighthouse")]), encoding="utf-8")
         records = [{"id": f"f00000000000000{n}", "created_at": at, "summary": "Lighthouse beacon calibration",
                     "decisions": [], "files": [], "open_threads": []}
                    for n, at in ((1, "2029-10-01T10:00:00+00:00"), (2, "2029-12-31T10:00:00+00:00"))]
@@ -746,6 +805,7 @@ class HookContractTests(unittest.TestCase):
 
     def test_prompt_recall_marks_done_pages_and_drops_retired_ones(self):
         (self.runtime / "brain.index.json").write_text(json.dumps([
+            self.project("importer"),
             {"i": "vault:plan-a", "l": "Importer plan", "k": "page", "p": "wiki/plan-a.md",
              "d": "importer rollout plan for the gateway", "t": []},
             {"i": "vault:plan-b", "l": "Importer notes", "k": "page", "p": "wiki/plan-b.md",
@@ -773,13 +833,14 @@ class HookContractTests(unittest.TestCase):
         # 'Important' and 'App' are capitalised in the index and nowhere else.
         cased = self.run_hook("asm-prompt-recall.js", {"prompt": "important regression widget"}).stdout
         self.assertIn("vault:app-rule", cased)
-        # A word written only in a page BODY now reaches the prompt on its own.
+        # Words written only in a page BODY rank, but never inject on their own: two generic
+        # words meet in hundreds of bodies by chance. brain_search still finds them.
         body = self.run_hook("asm-prompt-recall.js", {"prompt": "how do I replace robocopy with rsync"}).stdout
-        self.assertIn("vault:other-rule", body)
+        self.assertEqual(body, "")
 
     def test_prompt_recall_ledger_cools_a_node_for_six_prompts(self):
         self.write_index()
-        payload = {"session_id": "claude-recall-1", "prompt": "widget startup regression"}
+        payload = {"session_id": "claude-recall-1", "prompt": "widget startup regression"}  # names widget
         first = self.run_hook("asm-prompt-recall.js", payload)
         self.assertIn("vault:app-rule", first.stdout)
         # Served at turn 1, the node stays out of the next six prompts (turns 2-7).
@@ -1483,6 +1544,42 @@ def load_merge():
     assert spec.loader
     spec.loader.exec_module(merge)
     return merge
+
+
+class SearchScopeTests(unittest.TestCase):
+    """A query that names a mapped project is about it, however many files carry the name."""
+
+    def test_a_named_project_outranks_two_rare_words_in_an_unrelated_body(self):
+        nodes = [{"id": "agents:project:knx-programmer", "label": "knx-programmer", "layer": "agents",
+                  "kind": "dir", "path": "knx-programmer", "abs": "/p/knx-programmer"}]
+        nodes += [{"id": f"agents:knx-programmer/src/f{i}.ts", "label": f"f{i}.ts", "layer": "agents",
+                   "kind": "file", "path": f"knx-programmer/src/f{i}.ts", "abs": f"/p/knx-programmer/src/f{i}.ts"}
+                  for i in range(40)]
+        nodes.append({"id": "vault:voice", "label": "Voice cloning", "layer": "vault", "kind": "page",
+                      "path": "wiki/voice.md", "meta": {"description": "cloned voice"}})
+        with tempfile.TemporaryDirectory() as temp:
+            runtime = Path(temp)
+            (runtime / "brain.pages.json").write_text(json.dumps({"vault:voice": ["alpha", "beta"]}), encoding="utf-8")
+            (runtime / "memory.jsonl").write_text(json.dumps({
+                "id": "k000000000000001", "session_id": "s", "created_at": iso_days_ago(1), "agent": "t",
+                "summary": "knx-programmer settings screen fixed", "details": "", "files": [],
+                "decisions": [], "open_threads": []}) + "\n", encoding="utf-8")
+            ids = [item["id"] for item in load_mcp(runtime, nodes=nodes, links=[]).brain_search(
+                "alpha beta knx-programmer")]
+        self.assertLess(ids.index("memory:k000000000000001"), ids.index("vault:voice"))
+
+    def test_a_pasted_absolute_path_scopes_the_search(self):
+        nodes = [{"id": "agents:project:knx-programmer", "label": "knx-programmer", "layer": "agents",
+                  "kind": "dir", "path": "knx-programmer", "abs": "/p/knx-programmer"}]
+        with tempfile.TemporaryDirectory() as temp:
+            runtime = Path(temp)
+            (runtime / "memory.jsonl").write_text(json.dumps({
+                "id": "k000000000000003", "session_id": "s", "created_at": iso_days_ago(1), "agent": "t",
+                "summary": "knx-programmer settings screen fixed", "details": "", "files": [],
+                "decisions": [], "open_threads": []}) + "\n", encoding="utf-8")
+            ids = [item["id"] for item in load_mcp(runtime, nodes=nodes, links=[]).brain_search(
+                "/Users/x/Desktop/Projects/knx-programmer/src/a.ts")]
+        self.assertIn("memory:k000000000000003", ids)
 
 
 @unittest.skipUnless((PROJECT / "sources.json").exists(), "merge.py needs a local sources.json")

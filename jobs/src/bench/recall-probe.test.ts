@@ -14,7 +14,10 @@ function writeSnapshot(dir: string): void {
     abs: '', meta: { description: 'How the gateway deploy works', tags: ['deploy', 'gateway'] },
   };
   writeFileSync(join(dir, 'brain.json'), JSON.stringify({ generatedAt: new Date().toISOString(), nodes: [page], links: [] }));
+  // The hook injects only for a prompt that names a mapped project, so the snapshot maps two.
+  const project = (name: string) => ({ i: `agents:project:${name}`, l: name, k: 'dir', p: name, d: '', t: [] });
   writeFileSync(join(dir, 'brain.index.json'), JSON.stringify([
+    project('gateway'), project('lighthouse'),
     { i: page.id, l: page.label, k: 'page', p: page.path, d: page.meta.description, t: page.meta.tags },
   ]));
   writeFileSync(join(dir, 'brain.pages.json'), '{}');
