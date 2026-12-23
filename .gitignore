@@ -3,6 +3,8 @@ dist/
 data/
 .venv/
 __pycache__/
+# Written by the installer on Windows on ARM (x64 Python); machine-specific.
+.python-version
 artifacts/
 graphify-out/
 *.log
