@@ -835,7 +835,7 @@ class HookContractTests(unittest.TestCase):
             "tool_name": "Bash",
             "tool_input": {"command": (
                 f"cd {project} && cat > notes.md <<'EOF'\ncd elsewhere && touch phantom.txt\nEOF\n"
-                f"cd sub; touch a.txt; cd $SCRATCH && cat > pr.js; echo x > {project}/abs.txt"
+                f"cd sub; touch a.txt; cd $SCRATCH && cat > pr.js; echo x > {project / 'abs.txt'}"
             )},
             "cwd": str(base),
         })
