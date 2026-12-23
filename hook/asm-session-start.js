@@ -78,6 +78,15 @@ function pendingProposals() {
   return count;
 }
 
+// The same count in every session is a line agents learn to skip, so it shows when it moves.
+function proposalsMoved(count) {
+  const file = path.join(JOBS, 'proposals-shown.json');
+  const shown = readJsonFile(file);
+  if (shown && shown.count === count) return false;
+  try { fs.writeFileSync(file, JSON.stringify({ count, at: new Date().toISOString() })); } catch {}
+  return true;
+}
+
 // The background jobs (janitor, curator, refresh) report here, and loudly: vault dreaming
 // once failed every night for 47 days behind a wrapper that exited 0.
 function jobsLine() {
@@ -102,7 +111,7 @@ function jobsLine() {
     if (!reported) parts.push(`jobs launched ${ago(launch.at)} and never reported — see ~/.asm/jobs/logs`);
   }
   const pending = pendingProposals();
-  if (pending) parts.push(`${pending} proposal(s) wait for review: /asm-review`);
+  if (proposalsMoved(pending) && pending) parts.push(`${pending} proposal(s) wait for review: /asm-review`);
   return parts.length ? `Jobs: ${parts.join(' · ')}\n` : '';
 }
 
@@ -182,8 +191,8 @@ STANDING RULE for every agent — recall before reading; record after changing:
   Read that page BEFORE editing. This is rung 0, above any code-graph tool and grep.
 - Starting a task on a topic? mcp__asm__brain_search(topic) first.
 - Changing something shared? mcp__asm__brain_neighbors(node_id) for the blast radius.
-- After changing files, call mcp__asm__memory_record before the turn ends. Include the session id,
-  concrete results, files, decisions, and open threads. Never store secrets.
+- When a piece of work is finished, not after every turn, call mcp__asm__memory_record once for it:
+  the session id, concrete results, files, decisions, and open threads. Never store secrets.
 - Works with the visualization server down; it reads brain.json from disk.
 Full protocol + write-back: skill \`agent-shared-memory\`.
 `;
