@@ -20,8 +20,16 @@ const WRAPPERS = new Set(['nice', 'time', 'command', 'xargs', 'timeout', 'env', 
 
 const home = (p) => String(p)
   .replace(/^~(?=\/|$)/, os.homedir())
-  .replace(/^\$(?:\{HOME\}|HOME\b)/, os.homedir());
-const within = (p, root) => p === root || p.startsWith(`${root}/`);
+  .replace(/^\$(?:\{HOME\}|HOME\b)/, os.homedir())
+  // Git Bash on Windows names drives /c/…, which Node reads as C:\c\….
+  .replace(/^\/([A-Za-z])(?:\/|$)/, (m, d) => (process.platform === 'win32' ? `${d.toUpperCase()}:/` : m));
+// The part of p below root, or null. path.relative, not a `${root}/` prefix: on Windows paths
+// use `\` and compare without regard to case, and the prefix test never matched there.
+const relativeTo = (root, p) => {
+  const rel = path.relative(root, p);
+  return rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel) ? null : rel;
+};
+const within = (p, root) => relativeTo(root, p) !== null;
 
 // Mapped trees: every top-level folder of Projects (the parent of the ASM repo) that
 // sources.json does not exclude, plus the vault. Mirrors the refresh's discovery.
@@ -41,8 +49,8 @@ function rootOf(target, roots) {
   if (!target) return null;
   const abs = path.resolve(target);
   if (roots.vault && within(abs, roots.vault)) return roots.vault;
-  if (!abs.startsWith(`${roots.projects}/`)) return null;
-  const top = abs.slice(roots.projects.length + 1).split('/')[0];
+  const rel = relativeTo(roots.projects, abs);
+  const top = rel ? rel.split(path.sep)[0] : '';
   return top && !roots.exclude.has(top) ? path.join(roots.projects, top) : null;
 }
 

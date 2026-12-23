@@ -82,6 +82,12 @@ class RecallGateTest(unittest.TestCase):
         self.assertEqual(self.grep(self.projects / "backups"), "allow")
         self.assertEqual(self.grep(self.vault), "note")
 
+    def test_a_project_folder_starting_with_two_dots_is_still_mapped(self):
+        # `..foo` is a name, not the parent: containment must not read it as outside.
+        (self.projects / "..foo").mkdir()
+        self.prompt()
+        self.assertEqual(self.grep(self.projects / "..foo"), "note")
+
     def test_shell_searches(self):
         self.prompt()
         self.assertEqual(self.bash("ps aux | grep node", self.paco), "allow")
