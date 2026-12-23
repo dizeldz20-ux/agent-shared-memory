@@ -824,6 +824,51 @@ class HookContractTests(unittest.TestCase):
             str(Path(self.temp.name) / "+page.svelte"),
         ])
 
+    def test_shell_mutation_marker_follows_cd_and_skips_what_it_cannot_resolve(self):
+        # `cd <dir> && cat > x` writes x in <dir>. The marker put it in the session cwd, and the
+        # memory gate asked an agent to document six files that never existed.
+        base = Path(self.temp.name)
+        project = base / "project"
+        (project / "sub").mkdir(parents=True)
+        self.run_hook("asm-activity-hook.js", {
+            "session_id": "claude-cd-1",
+            "tool_name": "Bash",
+            "tool_input": {"command": (
+                f"cd {project} && cat > notes.md <<'EOF'\ncd elsewhere && touch phantom.txt\nEOF\n"
+                f"cd sub; touch a.txt; cd $SCRATCH && cat > pr.js; echo x > {project}/abs.txt"
+            )},
+            "cwd": str(base),
+        })
+        marker = json.loads((self.runtime / "sessions" / "claude-cd-1.json").read_text(encoding="utf-8"))
+        self.assertEqual(marker["files"], [
+            str(project / "notes.md"), str(project / "sub" / "a.txt"), str(project / "abs.txt"),
+        ])
+
+    def test_shell_mutation_marker_never_guesses_a_cd_it_cannot_follow(self):
+        # A cd inside ( … ) ends with it; options are not the directory; `cd x &` runs elsewhere.
+        base = Path(self.temp.name)
+        (base / "sub").mkdir()
+        self.run_hook("asm-activity-hook.js", {
+            "session_id": "claude-cd-2",
+            "tool_name": "Bash",
+            "tool_input": {"command": (
+                "(\n  cd sub\n  touch b.txt\n)\ntouch c.txt; (cd sub && touch d.txt) && touch e.txt; "
+                "cd -P sub && touch f.txt; cd .. 2>/dev/null && touch h.txt; "
+                "cd `git rev-parse --show-toplevel` && touch g.txt"
+            )},
+            "cwd": str(base),
+        })
+        marker = json.loads((self.runtime / "sessions" / "claude-cd-2.json").read_text(encoding="utf-8"))
+        self.assertEqual(marker["files"], [
+            str(base / "sub" / "b.txt"), str(base / "c.txt"), str(base / "sub" / "d.txt"),
+            str(base / "e.txt"), str(base / "sub" / "f.txt"), str(base / "h.txt"),
+        ])
+        self.run_hook("asm-activity-hook.js", {
+            "session_id": "claude-cd-3", "tool_name": "Bash",
+            "tool_input": {"command": "cd sub & touch y.txt"}, "cwd": str(base)})
+        marker = json.loads((self.runtime / "sessions" / "claude-cd-3.json").read_text(encoding="utf-8"))
+        self.assertEqual(marker["files"], [str(base / "y.txt")])
+
     def test_shell_mutation_marker_ignores_the_os_temp_folder_wherever_it_is(self):
         # Windows keeps temp under the user profile (AppData\\Local\\Temp), not under /tmp.
         fake_temp = Path.home() / "asm-fake-temp-tree"
