@@ -1,9 +1,9 @@
 #!/usr/bin/env node
-// Claude Code only: turns "recall before you read" from advice into a gate. The first
-// code search (Grep, Glob, or a recursive grep/rg/find in Bash) into a mapped project
-// during a prompt is denied once with the ASM calls to make instead, unless the session
-// already asked ASM something since that prompt. Repeating the same search passes, so
-// the map is consulted first and grep still answers what the map lacks.
+// Claude Code only: "recall before you read" at the moment it matters. The first code
+// search (Grep, Glob, or a recursive grep/rg/find in Bash) into a mapped project during a
+// prompt runs with one note naming the ASM calls to make, unless the session already asked
+// ASM something since that prompt. It used to deny that search: 2,017 denials in 14 days,
+// each a wasted round trip; ~800 were followed straight by another Grep or shell call.
 // Deployed copy: ~/.asm/hooks/asm-recall-gate.js. It must never break the session.
 
 const fs = require('fs');
@@ -20,8 +20,16 @@ const WRAPPERS = new Set(['nice', 'time', 'command', 'xargs', 'timeout', 'env', 
 
 const home = (p) => String(p)
   .replace(/^~(?=\/|$)/, os.homedir())
-  .replace(/^\$(?:\{HOME\}|HOME\b)/, os.homedir());
-const within = (p, root) => p === root || p.startsWith(`${root}/`);
+  .replace(/^\$(?:\{HOME\}|HOME\b)/, os.homedir())
+  // Git Bash on Windows names drives /c/…, which Node reads as C:\c\….
+  .replace(/^\/([A-Za-z])(?:\/|$)/, (m, d) => (process.platform === 'win32' ? `${d.toUpperCase()}:/` : m));
+// The part of p below root, or null. path.relative, not a `${root}/` prefix: on Windows paths
+// use `\` and compare without regard to case, and the prefix test never matched there.
+const relativeTo = (root, p) => {
+  const rel = path.relative(root, p);
+  return rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel) ? null : rel;
+};
+const within = (p, root) => relativeTo(root, p) !== null;
 
 // Mapped trees: every top-level folder of Projects (the parent of the ASM repo) that
 // sources.json does not exclude, plus the vault. Mirrors the refresh's discovery.
@@ -41,8 +49,8 @@ function rootOf(target, roots) {
   if (!target) return null;
   const abs = path.resolve(target);
   if (roots.vault && within(abs, roots.vault)) return roots.vault;
-  if (!abs.startsWith(`${roots.projects}/`)) return null;
-  const top = abs.slice(roots.projects.length + 1).split('/')[0];
+  const rel = relativeTo(roots.projects, abs);
+  const top = rel ? rel.split(path.sep)[0] : '';
   return top && !roots.exclude.has(top) ? path.join(roots.projects, top) : null;
 }
 
@@ -137,12 +145,12 @@ function decide(event, now = Date.now()) {
   });
 }
 
-function reason(roots) {
+function note(roots) {
   return [
-    `ASM has ${roots.join(', ')} mapped, and this prompt has not asked the map yet.`,
-    'Before searching code: mcp__asm__brain_search("<topic>") and, for a file you know, mcp__asm__brain_context("<absolute path>"); read the vault_pages they return.',
+    `ASM maps ${roots.map((r) => path.basename(r)).join(', ')}, and this prompt has not asked it yet.`,
+    'mcp__asm__brain_search("<project> <topic>") returns the decisions and traps recorded about it;',
+    'before editing a file, mcp__asm__brain_context("<absolute path>") returns the vault pages about it.',
     `If the ASM tools are deferred, load them first: ${LOAD_TOOLS}.`,
-    'Search with grep only for what the map lacks. Repeating this same search now is allowed.',
   ].join(' ');
 }
 
@@ -151,11 +159,9 @@ process.stdin.on('data', (chunk) => (raw += chunk));
 process.stdin.on('end', () => {
   if (process.env.ASM_JOB === '1') return process.exit(0);
   try {
-    const denied = decide(JSON.parse(raw.replace(/^\uFEFF/, '')));
-    if (Array.isArray(denied)) {
-      process.stdout.write(JSON.stringify({ hookSpecificOutput: {
-        hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason(denied),
-      } }));
+    const roots = decide(JSON.parse(raw.replace(/^\uFEFF/, '')));
+    if (Array.isArray(roots)) {
+      process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: note(roots) } }));
     }
   } catch { /* a gate that fails stays open */ }
   // No process.exit here: it could cut a piped stdout write short on Windows.

@@ -1,5 +1,6 @@
 """Contract tests for hook/asm-recall-gate.js — the first code search of a prompt into a
-mapped project is bounced once to ASM unless the session already asked the map."""
+mapped project runs with one note pointing at ASM, unless the session already asked the map.
+It never blocks: 2,017 denials in 14 days each cost the agent a round trip."""
 
 from __future__ import annotations
 
@@ -41,10 +42,16 @@ class RecallGateTest(unittest.TestCase):
     def run_hook(self, payload, env=None):
         result = subprocess.run(["node", str(HOOK)], input=json.dumps({"session_id": "s1", **payload}),
                                 text=True, capture_output=True, env=env or self.env, timeout=8, check=True)
-        return json.loads(result.stdout)["hookSpecificOutput"]["permissionDecision"] if result.stdout else "allow"
+        if not result.stdout:
+            return "allow"
+        out = json.loads(result.stdout)["hookSpecificOutput"]
+        self.assertNotIn("permissionDecision", out, "the gate never blocks a search")
+        self.assertEqual(out["hookEventName"], "PreToolUse")  # any other name and Claude Code drops the note
+        self.last_note = out["additionalContext"]
+        return "note"
 
     def prompt(self):
-        self.run_hook({"hook_event_name": "UserPromptSubmit", "prompt": "x"})
+        self.assertEqual(self.run_hook({"hook_event_name": "UserPromptSubmit", "prompt": "x"}), "allow")
 
     def grep(self, path, cwd=None):
         return self.run_hook({"hook_event_name": "PreToolUse", "tool_name": "Grep",
@@ -54,40 +61,54 @@ class RecallGateTest(unittest.TestCase):
         return self.run_hook({"hook_event_name": "PreToolUse", "tool_name": "Bash",
                               "tool_input": {"command": command}, "cwd": str(cwd)})
 
-    def test_first_search_is_bounced_once_per_prompt(self):
+    def test_first_search_gets_one_note_per_prompt(self):
         self.prompt()
-        self.assertEqual(self.grep(self.paco / "src"), "deny")
+        self.assertEqual(self.grep(self.paco / "src"), "note")
         self.assertEqual(self.grep(self.paco), "allow")
         self.prompt()
-        self.assertEqual(self.grep(self.paco), "deny")
+        self.assertEqual(self.grep(self.paco), "note")
 
     def test_asking_the_map_first_opens_the_gate(self):
         self.prompt()
-        self.run_hook({"hook_event_name": "PreToolUse", "tool_name": "mcp__asm__brain_search", "tool_input": {"query": "x"}})
+        self.assertEqual(self.run_hook({"hook_event_name": "PreToolUse", "tool_name": "mcp__asm__brain_search",
+                                        "tool_input": {"query": "x"}}), "allow")
         self.assertEqual(self.grep(self.paco), "allow")
         self.prompt()
-        self.assertEqual(self.grep(self.paco), "deny")
+        self.assertEqual(self.grep(self.paco), "note")
 
     def test_unmapped_and_excluded_trees_pass(self):
         self.prompt()
         self.assertEqual(self.grep(Path(self.tmp.name) / "runtime"), "allow")
         self.assertEqual(self.grep(self.projects / "backups"), "allow")
-        self.assertEqual(self.grep(self.vault), "deny")
+        self.assertEqual(self.grep(self.vault), "note")
+
+    def test_a_project_folder_starting_with_two_dots_is_still_mapped(self):
+        # `..foo` is a name, not the parent: containment must not read it as outside.
+        (self.projects / "..foo").mkdir()
+        self.prompt()
+        self.assertEqual(self.grep(self.projects / "..foo"), "note")
 
     def test_shell_searches(self):
         self.prompt()
         self.assertEqual(self.bash("ps aux | grep node", self.paco), "allow")
         self.assertEqual(self.bash("grep -n foo src/a.ts", self.paco), "allow")
-        self.assertEqual(self.bash(f'cd {self.paco} && grep -rn "a|b" .', self.projects.parent), "deny")
+        self.assertEqual(self.bash(f'cd {self.paco} && grep -rn "a|b" .', self.projects.parent), "note")
         self.prompt()
-        self.assertEqual(self.bash("rg foo", self.paco), "deny")
+        self.assertEqual(self.bash("rg foo", self.paco), "note")
         self.prompt()
-        self.assertEqual(self.bash("ls && git grep foo", self.paco), "deny")
+        self.assertEqual(self.bash("ls && git grep foo", self.paco), "note")
         self.prompt()
         self.assertEqual(self.bash("git commit -F - <<'EOF'\ngrep -r is slow, don't\nEOF", self.paco), "allow")
         for command in (f"git -C {self.paco} --no-pager grep foo", "timeout 10 grep -r foo .", "nice -n 5 rg foo"):
             self.prompt()
-            self.assertEqual(self.bash(command, self.projects.parent if "-C" in command else self.paco), "deny", command)
+            self.assertEqual(self.bash(command, self.projects.parent if "-C" in command else self.paco), "note", command)
+
+    def test_the_note_names_the_project_to_search(self):
+        self.prompt()
+        self.assertEqual(self.grep(self.paco / "src"), "note")
+        self.assertIn("PacoBot", self.last_note)
+        self.assertIn("mcp__asm__brain_search", self.last_note)
+        self.assertIn("mcp__asm__brain_context", self.last_note)
 
     def test_grep_of_one_known_file_passes(self):
         self.prompt()
