@@ -101,7 +101,9 @@ function cleanCandidate(value) {
     .replace(/:\d+(?::\d+)?$/, '');
   // Shell commands pass `~/x` unexpanded; resolving it against cwd fabricated paths like
   // <cwd>/~/.asm/pending.jsonl that then entered the graph-matching pipeline as files.
-  return /^~(?:[\/\\]|$)/.test(cleaned) ? path.join(os.homedir(), cleaned.slice(1)) : cleaned;
+  if (/^~(?:[\/\\]|$)/.test(cleaned)) return path.join(os.homedir(), cleaned.slice(1));
+  // Git Bash on Windows names drives /c/…, which Node reads as C:\c\….
+  return process.platform === 'win32' ? cleaned.replace(/^\/([A-Za-z])(?:\/|$)/, (_, d) => `${d.toUpperCase()}:/`) : cleaned;
 }
 
 // Mutation targets that are never project files: device nodes, `date +%Y…` format strings
